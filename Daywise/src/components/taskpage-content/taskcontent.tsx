@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Alert,
   KeyboardAvoidingView,
@@ -23,8 +23,18 @@ import {
   type Priority,
   type Task,
 } from "@/Database/db";
+import { syncTaskNotifications } from "@/notifications/notifications";
+import {
+  formatDateLong,
+  formatTime,
+  parseDate,
+  parseDateInput,
+  parseTimeInput,
+  toDateTime,
+} from "@/utils/datetime";
 import { useTheme } from "@/theme/themeProvider";
 import type { Colors } from "@/theme/themes";
+import BrandLogo from "../Brand_logo/Brandlogo";
 
 /* ───────────── Theme ───────────── */
 
@@ -40,21 +50,21 @@ const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "
 const PRIORITIES: Priority[] = ["high", "medium", "low"];
 const PRIORITY_RANK: Record<Priority, number> = { high: 0, medium: 1, low: 2 };
 
-function toISO(d: Date) {
-  const m = String(d.getMonth() + 1).padStart(2, "0");
-  const day = String(d.getDate()).padStart(2, "0");
-  return `${d.getFullYear()}-${m}-${day}`;
-}
+type Filter = "all" | "done" | "pending" | "overdue";
 
-function parseDate(s: string) {
-  const [y, m, d] = s.slice(0, 10).split("-").map(Number);
-  return new Date(y, (m || 1) - 1, d || 1);
-}
+const FILTERS: { key: Filter; label: string; hint: string }[] = [
+  { key: "all", label: "TOTAL TASK", hint: "Tap for all" },
+  { key: "done", label: "DONE", hint: "Tap for done" },
+  { key: "pending", label: "PENDING", hint: "Tap for pending" },
+  { key: "overdue", label: "OVERDUE", hint: "Tap for overdue" },
+];
 
-function isValidDate(s: string) {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return false;
-  return toISO(parseDate(s)) === s;
-}
+const EMPTY_TEXT: Record<Filter, string> = {
+  all: "No tasks yet. Tap “New task” to add one.",
+  done: "No completed tasks yet.",
+  pending: "No pending tasks. You’re all caught up.",
+  overdue: "No overdue tasks. You’re on track.",
+};
 
 function dayDiff(s: string) {
   const today = new Date();
@@ -62,18 +72,29 @@ function dayDiff(s: string) {
   return Math.round((parseDate(s).getTime() - today.getTime()) / 86400000);
 }
 
-function dueLabel(s: string | null) {
+function dueLabel(s: string | null, time: string | null) {
   if (!s) return "No date";
   const diff = dayDiff(s);
-  if (diff < 0) return `${Math.abs(diff)}d overdue`;
-  if (diff === 0) return "Today";
-  if (diff === 1) return "Tomorrow";
-  const d = parseDate(s);
-  return `${MONTHS[d.getMonth()]} ${d.getDate()}`;
+  let label: string;
+  if (diff < 0) label = `${Math.abs(diff)}d overdue`;
+  else if (diff === 0) label = "Today";
+  else if (diff === 1) label = "Tomorrow";
+  else {
+    const d = parseDate(s);
+    label = `${MONTHS[d.getMonth()]} ${d.getDate()}`;
+  }
+  return time && diff >= 0 ? `${label}, ${formatTime(time)}` : label;
 }
 
-function isOverdue(t: Task) {
-  return !t.completed && !!t.dueDate && dayDiff(t.dueDate) < 0;
+function isOverdue(t: Task, now: number) {
+  return !t.completed && !!t.dueDate && toDateTime(t.dueDate, t.dueTime).getTime() < now;
+}
+
+function matches(t: Task, filter: Filter, now: number) {
+  if (filter === "done") return t.completed;
+  if (filter === "pending") return !t.completed;
+  if (filter === "overdue") return isOverdue(t, now);
+  return true;
 }
 
 /* ───────────── Screen ───────────── */
@@ -89,54 +110,73 @@ export default function Taskcontent() {
   };
 
   const [tasks, setTasks] = useState<Task[]>([]);
+  const [filter, setFilter] = useState<Filter>("all");
+
+  // Current time, refreshed so tasks turn overdue while the page is open
+  const [now, setNow] = useState(() => Date.now());
 
   // Modal form state
   const [modalVisible, setModalVisible] = useState(false);
   const [editingId, setEditingId] = useState<number | null>(null);
   const [title, setTitle] = useState("");
   const [due, setDue] = useState("");
+  const [dueTime, setDueTime] = useState("");
   const [priority, setPriority] = useState<Priority>("medium");
   const [error, setError] = useState("");
 
   // Sort order: true = High → Low, false = Low → High
   const [highFirst, setHighFirst] = useState(true);
 
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 15000);
+    return () => clearInterval(timer);
+  }, []);
+
   // Load from SQLite every time this page gains focus
   useFocusEffect(
     useCallback(() => {
       let active = true;
+      setNow(Date.now());
       getTasks()
         .then((rows) => {
           if (active) setTasks(rows);
         })
-        .catch(() => {});
+        .catch((e) => console.error("Failed to load tasks", e));
       return () => {
         active = false;
       };
     }, [])
   );
 
-  // Runs a DB write, then reloads the list. Returns true on success.
+  const reload = async () => {
+    const rows = await getTasks();
+    setTasks(rows);
+    syncTaskNotifications();
+  };
+
+  // Runs a DB write, reloads the list, then re-syncs notifications.
+  // Covers add / edit / complete / delete in one place.
   const run = async (action: () => Promise<void>) => {
     try {
       await action();
-      setTasks(await getTasks());
+      await reload();
       return true;
-    } catch {
+    } catch (e) {
+      console.error("Task update failed", e);
+      // Show what is really saved, even if only part of the action worked
+      reload().catch((err) => console.error("Failed to reload tasks", err));
       Alert.alert("Something went wrong", "Could not update your tasks. Please try again.");
       return false;
     }
   };
 
-  const stats = useMemo(() => {
-    const done = tasks.filter((t) => t.completed).length;
-    return {
-      total: tasks.length,
-      done,
-      pending: tasks.length - done,
-      overdue: tasks.filter(isOverdue).length,
-    };
-  }, [tasks]);
+  // Counts always cover every task, not only the filtered list
+  const stats: Record<Filter, number> = {
+    all: tasks.length,
+    done: tasks.filter((t) => matches(t, "done", now)).length,
+    pending: tasks.filter((t) => matches(t, "pending", now)).length,
+    overdue: tasks.filter((t) => matches(t, "overdue", now)).length,
+  };
 
   const sorted = useMemo(() => {
     return [...tasks].sort((a, b) => {
@@ -145,18 +185,27 @@ export default function Taskcontent() {
       // 2. priority (direction depends on the sort button)
       const byPriority = PRIORITY_RANK[a.priority] - PRIORITY_RANK[b.priority];
       if (byPriority !== 0) return highFirst ? byPriority : -byPriority;
-      // 3. same priority: earliest due date first, no date last
-      const av = a.dueDate ? parseDate(a.dueDate).getTime() : Infinity;
-      const bv = b.dueDate ? parseDate(b.dueDate).getTime() : Infinity;
+      // 3. same priority: earliest due date + time first, no date last
+      const av = a.dueDate ? toDateTime(a.dueDate, a.dueTime).getTime() : Infinity;
+      const bv = b.dueDate ? toDateTime(b.dueDate, b.dueTime).getTime() : Infinity;
       if (av === bv) return 0;
       return av < bv ? -1 : 1;
     });
   }, [tasks, highFirst]);
 
+  const visible = sorted.filter((t) => matches(t, filter, now));
+  const deleteLabel = filter === "all" ? "Delete all" : `Delete ${filter}`;
+
+  // Tapping the selected box again goes back to all tasks
+  const selectFilter = (key: Filter) => {
+    setFilter((current) => (current === key ? "all" : key));
+  };
+
   const openAdd = () => {
     setEditingId(null);
     setTitle("");
     setDue("");
+    setDueTime("");
     setPriority("medium");
     setError("");
     setModalVisible(true);
@@ -165,7 +214,8 @@ export default function Taskcontent() {
   const openEdit = (t: Task) => {
     setEditingId(t.id);
     setTitle(t.title);
-    setDue(t.dueDate ?? "");
+    setDue(t.dueDate ? formatDateLong(t.dueDate) : "");
+    setDueTime(t.dueTime ? formatTime(t.dueTime) : "");
     setPriority(t.priority);
     setError("");
     setModalVisible(true);
@@ -179,19 +229,35 @@ export default function Taskcontent() {
       setError("Give your task a title.");
       return;
     }
-    const date = due.trim();
-    if (date && !isValidDate(date)) {
-      setError("Use the date format YYYY-MM-DD.");
+    const dateText = due.trim();
+    const timeText = dueTime.trim();
+    const dueDate = dateText ? parseDateInput(dateText) : null;
+    const parsedTime = timeText ? parseTimeInput(timeText) : null;
+
+    if (dateText && !dueDate) {
+      setError("Date not recognized. Try December 23, 2026 or 2026-12-23.");
       return;
     }
-    const dueDate = date || null;
+    if (timeText && !dueDate) {
+      setError("Add a due date to use a time.");
+      return;
+    }
+    if (timeText && !parsedTime) {
+      setError("Time not recognized. Try 9pm, 8:30am or 21:30.");
+      return;
+    }
+    const finalTime = dueDate ? parsedTime : null;
 
     const ok = await run(() =>
       editingId === null
-        ? addTask(name, dueDate, priority)
-        : updateTask(editingId, name, dueDate, priority)
+        ? addTask(name, dueDate, finalTime, priority)
+        : updateTask(editingId, name, dueDate, finalTime, priority)
     );
-    if (ok) closeModal();
+    if (ok) {
+      // A new task would be hidden under Done or Overdue, so show all
+      if (editingId === null && (filter === "done" || filter === "overdue")) setFilter("all");
+      closeModal();
+    }
   };
 
   const toggleDone = (t: Task) => {
@@ -210,15 +276,27 @@ export default function Taskcontent() {
       },
     ]);
 
-  const confirmDeleteAll = () => {
-    if (tasks.length === 0) return;
-    Alert.alert("Delete all tasks", `All ${tasks.length} tasks will be removed.`, [
+  // Deletes only the tasks currently shown
+  const confirmDeleteShown = () => {
+    const ids = visible.map((t) => t.id);
+    if (ids.length === 0) return;
+    const kind = filter === "all" ? "" : `${filter} `;
+    const noun = ids.length === 1 ? "task" : "tasks";
+    const note = filter === "pending" ? " This includes overdue tasks." : "";
+
+    Alert.alert(deleteLabel, `${ids.length} ${kind}${noun} will be removed.${note}`, [
       { text: "Cancel", style: "cancel" },
       {
-        text: "Delete all",
+        text: "Delete",
         style: "destructive",
         onPress: () => {
-          run(() => deleteAllTasks());
+          run(async () => {
+            if (filter === "all") {
+              await deleteAllTasks();
+              return;
+            }
+            for (const id of ids) await deleteTask(id);
+          });
         },
       },
     ]);
@@ -231,7 +309,7 @@ export default function Taskcontent() {
         showsVerticalScrollIndicator={false}
       >
         {/* Header */}
-        <Text style={styles.brand}>DAYWISE</Text>
+        <BrandLogo/>
         <View style={styles.headerRow}>
           <Text style={styles.title}>Tasks</Text>
           <Pressable
@@ -245,32 +323,39 @@ export default function Taskcontent() {
           </Pressable>
         </View>
 
-        {/* Stats card */}
+        {/* Category boxes */}
         <View style={[styles.card, styles.statsCard]}>
-          <Stat label="TOTAL TASK" value={stats.total} />
-          <View style={styles.vDivider} />
-          <Stat label="DONE" value={stats.done} />
-          <View style={styles.vDivider} />
-          <Stat label="PENDING" value={stats.pending} />
-          <View style={styles.vDivider} />
-          <Stat label="OVERDUE" value={stats.overdue} danger={stats.overdue > 0} />
+          {FILTERS.map((f) => (
+            <Stat
+              key={f.key}
+              label={f.label}
+              hint={f.hint}
+              value={stats[f.key]}
+              selected={filter === f.key}
+              danger={f.key === "overdue" && stats.overdue > 0}
+              onPress={() => {
+                setNow(Date.now());
+                selectFilter(f.key);
+              }}
+            />
+          ))}
         </View>
 
-        {/* Delete all + Sort */}
+        {/* Delete shown + Sort */}
         <View style={styles.sortRow}>
           <Pressable
-            onPress={confirmDeleteAll}
-            disabled={tasks.length === 0}
+            onPress={confirmDeleteShown}
+            disabled={visible.length === 0}
             style={({ pressed }) => [
               styles.sortBtn,
-              tasks.length === 0 && styles.disabled,
+              visible.length === 0 && styles.disabled,
               pressed && styles.pressed,
             ]}
             accessibilityRole="button"
-            accessibilityLabel="Delete all tasks"
+            accessibilityLabel={`${deleteLabel} tasks`}
           >
             <Ionicons name="trash-outline" size={16} color={COLORS.high} />
-            <Text style={styles.sortText}>Delete all</Text>
+            <Text style={styles.sortText}>{deleteLabel}</Text>
           </Pressable>
 
           <Pressable
@@ -287,14 +372,14 @@ export default function Taskcontent() {
         </View>
 
         {/* List */}
-        {sorted.length === 0 ? (
+        {visible.length === 0 ? (
           <View style={styles.card}>
-            <Text style={styles.emptyText}>No tasks yet. Tap “New task” to add one.</Text>
+            <Text style={styles.emptyText}>{EMPTY_TEXT[filter]}</Text>
           </View>
         ) : (
           <View style={styles.card}>
-            {sorted.map((t, i) => {
-              const late = isOverdue(t);
+            {visible.map((t, i) => {
+              const late = isOverdue(t, now);
               return (
                 <View key={t.id} style={[styles.taskRow, i > 0 && styles.rowBorder]}>
                   <Pressable
@@ -319,7 +404,7 @@ export default function Taskcontent() {
                     </Text>
                     <View style={styles.metaRow}>
                       <Text style={[styles.meta, late && { color: COLORS.high }]}>
-                        {dueLabel(t.dueDate)}
+                        {dueLabel(t.dueDate, t.dueTime)}
                       </Text>
                       <Text style={styles.metaDot}>·</Text>
                       <Text style={[styles.meta, { color: PRIORITY_COLOR[t.priority] }]}>
@@ -385,11 +470,24 @@ export default function Taskcontent() {
                 setDue(v);
                 if (error) setError("");
               }}
-              placeholder="YYYY-MM-DD (optional)"
+              placeholder="December 23, 2026 (optional)"
               placeholderTextColor={COLORS.muted}
               style={styles.input}
-              keyboardType="numbers-and-punctuation"
-              maxLength={10}
+              maxLength={20}
+            />
+
+            <Text style={styles.fieldLabel}>DUE TIME</Text>
+            <TextInput
+              value={dueTime}
+              onChangeText={(v) => {
+                setDueTime(v);
+                if (error) setError("");
+              }}
+              placeholder="9pm, 8:30am or 21:30 (default 9am)"
+              placeholderTextColor={COLORS.muted}
+              style={styles.input}
+              autoCapitalize="none"
+              maxLength={8}
             />
 
             <Text style={styles.fieldLabel}>PRIORITY</Text>
@@ -429,13 +527,37 @@ export default function Taskcontent() {
   );
 }
 
-function Stat({ label, value, danger }: { label: string; value: number; danger?: boolean }) {
+type StatProps = {
+  label: string;
+  hint: string;
+  value: number;
+  selected: boolean;
+  danger: boolean;
+  onPress: () => void;
+};
+
+function Stat({ label, hint, value, selected, danger, onPress }: StatProps) {
   const { colors: COLORS, styles } = useThemed();
   return (
-    <View style={styles.stat}>
+    <Pressable
+      onPress={onPress}
+      style={({ pressed }) => [
+        styles.stat,
+        selected && styles.statOn,
+        pressed && styles.pressed,
+      ]}
+      accessibilityRole="button"
+      accessibilityState={{ selected }}
+      accessibilityLabel={`${label}: ${value}. ${hint}`}
+    >
       <Text style={[styles.statValue, danger && { color: COLORS.high }]}>{value}</Text>
-      <Text style={styles.statLabel}>{label}</Text>
-    </View>
+      <Text style={styles.statLabel} numberOfLines={1} adjustsFontSizeToFit>
+        {label}
+      </Text>
+      <Text style={styles.statHint} numberOfLines={1} adjustsFontSizeToFit>
+        {hint}
+      </Text>
+    </Pressable>
   );
 }
 
@@ -478,17 +600,27 @@ const makeStyles = (COLORS: Colors) =>
       paddingHorizontal: 16,
     },
 
-    statsCard: { flexDirection: "row", alignItems: "center", paddingVertical: 18 },
-    stat: { flex: 1, alignItems: "center" },
+    statsCard: { flexDirection: "row", gap: 4, paddingVertical: 8, paddingHorizontal: 8 },
+    stat: {
+      flex: 1,
+      alignItems: "center",
+      paddingVertical: 10,
+      paddingHorizontal: 2,
+      borderRadius: 14,
+      borderWidth: 1.5,
+      borderColor: "transparent",
+    },
+    statOn: { borderColor: COLORS.accent, backgroundColor: COLORS.background },
     statValue: { color: COLORS.text, fontSize: 28, fontWeight: "700" },
     statLabel: {
       color: COLORS.muted,
       fontSize: 10,
       fontWeight: "700",
-      letterSpacing: 1.2,
+      letterSpacing: 0.5,
       marginTop: 4,
+      textAlign: "center",
     },
-    vDivider: { width: 1, height: 36, backgroundColor: COLORS.border },
+    statHint: { color: COLORS.muted, fontSize: 9, marginTop: 3, textAlign: "center" },
 
     sortRow: {
       flexDirection: "row",

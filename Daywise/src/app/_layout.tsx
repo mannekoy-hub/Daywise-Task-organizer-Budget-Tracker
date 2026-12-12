@@ -1,5 +1,9 @@
+import { useCallback, useState } from "react";
+import { View } from "react-native";
 import { Stack } from "expo-router";
 import { ThemeProvider, useTheme } from "@/theme/themeProvider";
+import { useTaskNotifications } from "@/notifications/notifications";
+import Intro from "@/components/App_Intro/intro";
 
 function RootStack() {
   const { colors } = useTheme();
@@ -14,9 +18,16 @@ function RootStack() {
 }
 
 export default function RootLayout() {
+  useTaskNotifications();
+  const [showIntro, setShowIntro] = useState(true);
+  const handleFinish = useCallback(() => setShowIntro(false), []);
+
   return (
     <ThemeProvider>
-      <RootStack />
+      <View style={{ flex: 1 }}>
+        <RootStack />
+        {showIntro && <Intro onFinish={handleFinish} />}
+      </View>
     </ThemeProvider>
   );
 }

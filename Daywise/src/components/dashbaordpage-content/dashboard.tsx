@@ -4,9 +4,10 @@ import { useFocusEffect } from "expo-router";
 import { Ionicons } from "@expo/vector-icons";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { getBudget, getBudgetItems, getTasks, type BudgetItem, type Task } from "@/Database/db";
+import { formatTime, parseDate, toDateTime } from "@/utils/datetime";
 import { useTheme } from "@/theme/themeProvider";
 import type { Colors } from "@/theme/themes";
-
+import BrandLogo from "../Brand_logo/Brandlogo";
 /* ───────────── Data ───────────── */
 
 type DashboardData = {
@@ -28,7 +29,7 @@ function useDashboardData() {
         .then(([tasks, budget, items]) => {
           if (active) setData({ tasks, budget, items });
         })
-        .catch(() => {});
+        .catch((e) => console.error("Failed to load dashboard", e));
       return () => {
         active = false;
       };
@@ -52,25 +53,32 @@ const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "
 const DAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
 const BLOCKS = 10;
 
-function parseDate(s: string) {
-  const [y, m, d] = s.slice(0, 10).split("-").map(Number);
-  return new Date(y, (m || 1) - 1, d || 1);
-}
-
 function dayDiff(s: string) {
   const today = new Date();
   today.setHours(0, 0, 0, 0);
   return Math.round((parseDate(s).getTime() - today.getTime()) / 86400000);
 }
 
-function dueLabel(s: string | null) {
+function dueTimestamp(t: Task) {
+  return t.dueDate ? toDateTime(t.dueDate, t.dueTime).getTime() : Infinity;
+}
+
+function isLate(t: Task) {
+  return !t.completed && !!t.dueDate && dueTimestamp(t) < Date.now();
+}
+
+function dueLabel(s: string | null, time: string | null) {
   if (!s) return "No date";
   const diff = dayDiff(s);
-  if (diff < 0) return `${Math.abs(diff)}d overdue`;
-  if (diff === 0) return "Today";
-  if (diff === 1) return "Tomorrow";
-  const d = parseDate(s);
-  return `${MONTHS[d.getMonth()]} ${d.getDate()}`;
+  let label: string;
+  if (diff < 0) label = `${Math.abs(diff)}d overdue`;
+  else if (diff === 0) label = "Today";
+  else if (diff === 1) label = "Tomorrow";
+  else {
+    const d = parseDate(s);
+    label = `${MONTHS[d.getMonth()]} ${d.getDate()}`;
+  }
+  return time && diff >= 0 ? `${label}, ${formatTime(time)}` : label;
 }
 
 function peso(n: number) {
@@ -126,12 +134,15 @@ export default function Dashboard() {
   const taskStats = useMemo(() => {
     const pending = tasks.filter((t) => !t.completed);
     const done = tasks.length - pending.length;
-    const overdue = pending.filter((t) => t.dueDate && dayDiff(t.dueDate) < 0).length;
-    const today = pending.filter((t) => t.dueDate && dayDiff(t.dueDate) === 0).length;
+    const overdue = pending.filter(isLate).length;
+    // Due later today (already-late ones are counted under "overdue")
+    const today = pending.filter(
+      (t) => t.dueDate && dayDiff(t.dueDate) === 0 && !isLate(t)
+    ).length;
     const upNext = [...pending]
       .sort((a, b) => {
-        const av = a.dueDate ? parseDate(a.dueDate).getTime() : Infinity;
-        const bv = b.dueDate ? parseDate(b.dueDate).getTime() : Infinity;
+        const av = dueTimestamp(a);
+        const bv = dueTimestamp(b);
         if (av === bv) return a.id - b.id;
         return av < bv ? -1 : 1;
       })
@@ -166,7 +177,7 @@ export default function Dashboard() {
       showsVerticalScrollIndicator={false}
     >
       {/* Header */}
-      <Text style={styles.brand}>DAYWISE</Text>
+       <BrandLogo/>
       <View style={styles.dateRow}>
         <Text style={styles.date} numberOfLines={1} adjustsFontSizeToFit>
           {dateText}
@@ -238,7 +249,7 @@ export default function Dashboard() {
       ) : (
         <View style={styles.card}>
           {taskStats.upNext.map((t, i) => {
-            const late = t.dueDate ? dayDiff(t.dueDate) < 0 : false;
+            const late = isLate(t);
             return (
               <View key={t.id} style={[styles.taskRow, i > 0 && styles.rowBorder]}>
                 <View style={styles.flex}>
@@ -248,7 +259,7 @@ export default function Dashboard() {
                   <Text style={styles.itemSub}>{t.priority} priority</Text>
                 </View>
                 <Text style={[styles.due, late && { color: COLORS.high }]}>
-                  {dueLabel(t.dueDate)}
+                  {dueLabel(t.dueDate, t.dueTime)}
                 </Text>
               </View>
             );

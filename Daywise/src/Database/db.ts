@@ -1,4 +1,5 @@
 import * as SQLite from "expo-sqlite";
+import { toDateTime } from "@/utils/datetime";
 
 /* ───────────── Types ───────────── */
 
@@ -8,8 +9,10 @@ export type Task = {
   id: number;
   title: string;
   dueDate: string | null; // "YYYY-MM-DD"
+  dueTime: string | null; // "HH:MM" (24h), null = default 09:00
   priority: Priority;
   completed: boolean;
+  notified: boolean; // overdue catch-up already handled
 };
 
 export type BudgetItem = {
@@ -18,9 +21,26 @@ export type BudgetItem = {
   amount: number;
 };
 
-/* ───────────── Connection (opened once, tables created once) ───────────── */
+/* ───────────── Connection ───────────── */
 
 let dbPromise: Promise<SQLite.SQLiteDatabase> | null = null;
+
+async function migrate(db: SQLite.SQLiteDatabase) {
+  const row = await db.getFirstAsync<{ user_version: number }>("PRAGMA user_version");
+  const version = row?.user_version ?? 0;
+
+  if (version < 1) {
+    await db.withTransactionAsync(async () => {
+      await db.execAsync(`
+        ALTER TABLE tasks ADD COLUMN due_time TEXT;
+        ALTER TABLE tasks ADD COLUMN notified INTEGER NOT NULL DEFAULT 0;
+        UPDATE tasks SET notified = 1
+          WHERE due_date IS NOT NULL AND due_date < date('now', 'localtime');
+        PRAGMA user_version = 1;
+      `);
+    });
+  }
+}
 
 export function getDb() {
   if (!dbPromise) {
@@ -45,6 +65,7 @@ export function getDb() {
           value TEXT NOT NULL
         );
       `);
+      await migrate(db);
       return db;
     })().catch((e) => {
       dbPromise = null; // allow a retry if opening failed
@@ -60,29 +81,43 @@ type TaskRow = {
   id: number;
   title: string;
   due_date: string | null;
+  due_time: string | null;
   priority: Priority;
   completed: number;
+  notified: number;
 };
+
+// A task created/edited with a time that already passed must not fire "overdue"
+function alreadyPast(dueDate: string | null, dueTime: string | null) {
+  return !!dueDate && toDateTime(dueDate, dueTime).getTime() <= Date.now();
+}
 
 export async function getTasks(): Promise<Task[]> {
   const db = await getDb();
   const rows = await db.getAllAsync<TaskRow>(
-    "SELECT id, title, due_date, priority, completed FROM tasks"
+    "SELECT id, title, due_date, due_time, priority, completed, notified FROM tasks"
   );
   return rows.map((r) => ({
     id: r.id,
     title: r.title,
     dueDate: r.due_date,
+    dueTime: r.due_time,
     priority: r.priority,
     completed: r.completed === 1,
+    notified: r.notified === 1,
   }));
 }
 
-export async function addTask(title: string, dueDate: string | null, priority: Priority) {
+export async function addTask(
+  title: string,
+  dueDate: string | null,
+  dueTime: string | null,
+  priority: Priority
+) {
   const db = await getDb();
   await db.runAsync(
-    "INSERT INTO tasks (title, due_date, priority, completed) VALUES (?, ?, ?, 0)",
-    [title, dueDate, priority]
+    "INSERT INTO tasks (title, due_date, due_time, priority, completed, notified) VALUES (?, ?, ?, ?, 0, ?)",
+    [title, dueDate, dueTime, priority, alreadyPast(dueDate, dueTime) ? 1 : 0]
   );
 }
 
@@ -90,20 +125,26 @@ export async function updateTask(
   id: number,
   title: string,
   dueDate: string | null,
+  dueTime: string | null,
   priority: Priority
 ) {
   const db = await getDb();
-  await db.runAsync("UPDATE tasks SET title = ?, due_date = ?, priority = ? WHERE id = ?", [
-    title,
-    dueDate,
-    priority,
-    id,
-  ]);
+  await db.runAsync(
+    "UPDATE tasks SET title = ?, due_date = ?, due_time = ?, priority = ?, notified = ? WHERE id = ?",
+    [title, dueDate, dueTime, priority, alreadyPast(dueDate, dueTime) ? 1 : 0, id]
+  );
 }
 
 export async function setTaskCompleted(id: number, completed: boolean) {
   const db = await getDb();
   await db.runAsync("UPDATE tasks SET completed = ? WHERE id = ?", [completed ? 1 : 0, id]);
+}
+
+export async function markTasksNotified(ids: number[]) {
+  if (ids.length === 0) return;
+  const db = await getDb();
+  const marks = ids.map(() => "?").join(",");
+  await db.runAsync(`UPDATE tasks SET notified = 1 WHERE id IN (${marks})`, ids);
 }
 
 export async function deleteTask(id: number) {
@@ -116,7 +157,7 @@ export async function deleteAllTasks() {
   await db.runAsync("DELETE FROM tasks");
 }
 
-/* ───────────── Budget ───────────── */
+/* ───────────── Budget (unchanged) ───────────── */
 
 export async function getSetting(key: string): Promise<string | null> {
   const db = await getDb();

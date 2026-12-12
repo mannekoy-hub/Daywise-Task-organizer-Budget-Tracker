@@ -25,6 +25,7 @@ import {
 } from "@/Database/db";
 import { useTheme } from "@/theme/themeProvider";
 import type { Colors } from "@/theme/themes";
+import BrandLogo from "../Brand_logo/Brandlogo";
 
 /* ───────────── Theme ───────────── */
 
@@ -222,7 +223,7 @@ export default function Budgetpage() {
         showsVerticalScrollIndicator={false}
       >
         {/* Header */}
-        <Text style={styles.brand}>DAYWISE</Text>
+         <BrandLogo/>
         <View style={styles.headerRow}>
           <Text style={styles.title}>Budget</Text>
           <Pressable
