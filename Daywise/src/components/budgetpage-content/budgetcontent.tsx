@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Alert,
   KeyboardAvoidingView,
@@ -13,6 +13,9 @@ import {
 import { useFocusEffect } from "expo-router";
 import { Ionicons } from "@expo/vector-icons";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
+import { File, Paths } from "expo-file-system";
+import * as Print from "expo-print";
+import * as Sharing from "expo-sharing";
 import {
   addBudgetItem,
   deleteAllBudgetItems,
@@ -25,7 +28,9 @@ import {
 } from "@/Database/db";
 import { useTheme } from "@/theme/themeProvider";
 import type { Colors } from "@/theme/themes";
+import { useWorkspace } from "@/context/WorkspaceContext";
 import BrandLogo from "../Brand_logo/Brandlogo";
+import WorkspaceButton from "../Workspace_button/workspacebutton";
 
 /* ───────────── Theme ───────────── */
 
@@ -38,6 +43,8 @@ function useThemed() {
 /* ───────────── Helpers ───────────── */
 
 const BLOCKS = 10;
+
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
 function peso(n: number) {
   const neg = n < 0;
@@ -58,11 +65,113 @@ function parseAmount(v: string) {
   return Number.isFinite(n) ? Math.round(n * 100) / 100 : NaN;
 }
 
+/* ───────────── Receipt (PDF) ───────────── */
+
+// Makes user text safe to place inside HTML
+function escapeHtml(s: string) {
+  return s
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+// Peso text for the receipt (the peso sign as an HTML entity so every PDF viewer shows it)
+function pesoHtml(n: number) {
+  return peso(n).replace("₱", "&#8369;");
+}
+
+function receiptDate(d: Date) {
+  const h = d.getHours();
+  const h12 = h % 12 || 12;
+  const min = String(d.getMinutes()).padStart(2, "0");
+  return `${MONTHS[d.getMonth()]} ${d.getDate()}, ${d.getFullYear()}, ${h12}:${min} ${
+    h >= 12 ? "PM" : "AM"
+  }`;
+}
+
+type ReceiptData = {
+  workspace: string;
+  items: BudgetItem[];
+  budget: number;
+  spent: number;
+  remaining: number;
+};
+
+// A narrow, centered slip on a normal page. Black on white so it prints cleanly.
+function buildReceiptHtml({ workspace, items, budget, spent, remaining }: ReceiptData) {
+  const over = remaining < 0;
+
+  const rows = items
+    .map(
+      (it) =>
+        `<tr><td class="name">${escapeHtml(it.name)}</td><td class="price">${pesoHtml(
+          it.amount
+        )}</td></tr>`
+    )
+    .join("");
+
+  return `<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 32px 16px;
+    background: #ffffff;
+    color: #111111;
+    font-family: Helvetica, Arial, sans-serif;
+  }
+  .slip { width: 320px; max-width: 100%; margin: 0 auto; }
+  .center { text-align: center; }
+  .title { font-size: 18px; font-weight: 700; letter-spacing: 3px; margin: 0; }
+  .workspace { font-size: 14px; margin-top: 6px; font-weight: 600; word-break: break-word; }
+  .date { font-size: 11px; color: #555555; margin-top: 4px; }
+  .rule { border: 0; border-top: 1px dashed #888888; margin: 16px 0; }
+  table { width: 100%; border-collapse: collapse; }
+  tr { page-break-inside: avoid; }
+  td { padding: 5px 0; font-size: 13px; vertical-align: top; }
+  td.name { padding-right: 12px; word-break: break-word; }
+  td.price { text-align: right; white-space: nowrap; font-weight: 600; }
+  .totals td { font-size: 13px; padding: 4px 0; }
+  .grand td { font-size: 15px; font-weight: 700; padding-top: 8px; }
+  .over { text-align: center; font-size: 12px; font-weight: 700; letter-spacing: 2px; margin-top: 10px; }
+  .count { font-size: 11px; color: #555555; text-align: center; margin-top: 16px; }
+</style>
+</head>
+<body>
+  <div class="slip">
+    <div class="center">
+      <p class="title">BUDGET RECEIPT</p>
+      <div class="workspace">${escapeHtml(workspace)}</div>
+      <div class="date">${escapeHtml(receiptDate(new Date()))}</div>
+    </div>
+    <hr class="rule" />
+    <table>${rows}</table>
+    <hr class="rule" />
+    <table class="totals">
+      <tr><td>Budget</td><td class="price">${pesoHtml(budget)}</td></tr>
+      <tr><td>Expenses</td><td class="price">${pesoHtml(spent)}</td></tr>
+      <tr class="grand"><td>Remaining</td><td class="price">${pesoHtml(remaining)}</td></tr>
+    </table>
+    ${over ? '<div class="over">OVER BUDGET</div>' : ""}
+    <div class="count">${items.length} ${items.length === 1 ? "item" : "items"}</div>
+  </div>
+</body>
+</html>`;
+}
+
 /* ───────────── Screen ───────────── */
 
 export default function Budgetpage() {
   const insets = useSafeAreaInsets();
   const { colors: COLORS, styles } = useThemed();
+  // Budget has its own workspace
+  const { budgetWorkspaceId: workspaceId, budgetWorkspaceName } = useWorkspace();
 
   const [budget, setBudgetAmount] = useState(0);
   const [items, setItems] = useState<BudgetItem[]>([]);
@@ -82,7 +191,11 @@ export default function Budgetpage() {
   const [budgetInput, setBudgetInput] = useState("");
   const [budgetError, setBudgetError] = useState("");
 
-  // Load from SQLite every time this page gains focus
+  // Share receipt state. The ref blocks a second tap before the screen has re-rendered.
+  const [sharing, setSharing] = useState(false);
+  const sharingRef = useRef(false);
+
+  // Reload when this page gains focus or the Budget workspace changes
   useFocusEffect(
     useCallback(() => {
       let active = true;
@@ -96,8 +209,23 @@ export default function Budgetpage() {
       return () => {
         active = false;
       };
-    }, [])
+    }, [workspaceId])
   );
+
+  // Also reload right away when the workspace changes, even if the page stays open
+  useEffect(() => {
+    let active = true;
+    Promise.all([getBudget(), getBudgetItems()])
+      .then(([b, rows]) => {
+        if (!active) return;
+        setBudgetAmount(b);
+        setItems(rows);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [workspaceId]);
 
   // Runs a DB write, then reloads the data. Returns true on success.
   const run = async (action: () => Promise<void>) => {
@@ -193,6 +321,57 @@ export default function Budgetpage() {
     ]);
   };
 
+  /* ── Share receipt ── */
+
+  // Builds a PDF receipt of the items shown (in the current order) and opens the share sheet
+  const shareReceipt = async () => {
+    if (sharingRef.current || sorted.length === 0) return;
+    sharingRef.current = true;
+    setSharing(true);
+    let step = "checking that sharing is available";
+    try {
+      const canShare = await Sharing.isAvailableAsync();
+      if (!canShare) {
+        Alert.alert("Sharing not available", "This device can't share files from the app.");
+        return;
+      }
+
+      step = "creating the PDF";
+      const html = buildReceiptHtml({
+        workspace: `Budget · ${budgetWorkspaceName}`,
+        items: sorted,
+        budget,
+        spent: stats.spent,
+        remaining: stats.remaining,
+      });
+      const { base64 } = await Print.printToFileAsync({ html, base64: true });
+      if (!base64) throw new Error("The PDF came back empty.");
+
+      // Android won't let the app (or the share sheet) read the file expo-print saves,
+      // so write the PDF ourselves into the app's cache folder, with a readable file name
+      step = "saving the PDF file";
+      const bytes = Uint8Array.from(atob(base64), (c) => c.charCodeAt(0));
+      const target = new File(Paths.cache, "Budget-Receipt.pdf");
+      if (target.exists) await target.delete();
+      await target.create();
+      await target.write(bytes);
+
+      step = "opening the share sheet";
+      await Sharing.shareAsync(target.uri, {
+        mimeType: "application/pdf",
+        dialogTitle: "Share receipt",
+        UTI: "com.adobe.pdf",
+      });
+    } catch (e) {
+      console.error(`Receipt failed while ${step}`, e);
+      const detail = e instanceof Error ? e.message : String(e);
+      Alert.alert("Could not share the receipt", `Problem while ${step}.\n\n${detail}`);
+    } finally {
+      sharingRef.current = false;
+      setSharing(false);
+    }
+  };
+
   /* ── Budget modal handlers ── */
 
   const openBudget = () => {
@@ -223,18 +402,21 @@ export default function Budgetpage() {
         showsVerticalScrollIndicator={false}
       >
         {/* Header */}
-         <BrandLogo/>
+        <BrandLogo />
         <View style={styles.headerRow}>
           <Text style={styles.title}>Budget</Text>
-          <Pressable
-            onPress={openAdd}
-            style={({ pressed }) => [styles.newBtn, pressed && styles.pressed]}
-            accessibilityRole="button"
-            accessibilityLabel="Add new item"
-          >
-            <Ionicons name="add" size={20} color={COLORS.activeText} />
-            <Text style={styles.newBtnText}>New item</Text>
-          </Pressable>
+          <View style={styles.headerActions}>
+            <WorkspaceButton scope="budget" />
+            <Pressable
+              onPress={openAdd}
+              style={({ pressed }) => [styles.newBtn, pressed && styles.pressed]}
+              accessibilityRole="button"
+              accessibilityLabel="Add new item"
+            >
+              <Ionicons name="add" size={20} color={COLORS.activeText} />
+              <Text style={styles.newBtnText}>New item</Text>
+            </Pressable>
+          </View>
         </View>
 
         {/* Summary card */}
@@ -242,6 +424,12 @@ export default function Budgetpage() {
           <View style={styles.budgetTop}>
             <View style={styles.flex}>
               <Text style={styles.label}>BUDGET</Text>
+              <View style={styles.chip}>
+                <Ionicons name="wallet-outline" size={12} color={COLORS.accentLight} />
+                <Text style={styles.chipText} numberOfLines={1}>
+                  {budgetWorkspaceName}
+                </Text>
+              </View>
               <Text style={styles.budgetValue} numberOfLines={1} adjustsFontSizeToFit>
                 {peso(budget)}
               </Text>
@@ -288,7 +476,7 @@ export default function Budgetpage() {
           </View>
         </View>
 
-        {/* Delete all + Sort */}
+        {/* Delete all + Share + Sort */}
         <View style={styles.sortRow}>
           <Pressable
             onPress={confirmDeleteAll}
@@ -301,8 +489,27 @@ export default function Budgetpage() {
             accessibilityRole="button"
             accessibilityLabel="Delete all items"
           >
-            <Ionicons name="trash-outline" size={16} color={COLORS.high} />
-            <Text style={styles.sortText}>Delete all</Text>
+            <Ionicons name="trash-outline" size={15} color={COLORS.high} />
+            <Text style={styles.sortText} numberOfLines={1}>
+              Delete all
+            </Text>
+          </Pressable>
+
+          <Pressable
+            onPress={shareReceipt}
+            disabled={items.length === 0 || sharing}
+            style={({ pressed }) => [
+              styles.sortBtn,
+              (items.length === 0 || sharing) && styles.disabled,
+              pressed && styles.pressed,
+            ]}
+            accessibilityRole="button"
+            accessibilityLabel="Share receipt"
+          >
+            <Ionicons name="share-outline" size={15} color={COLORS.accentLight} />
+            <Text style={styles.sortText} numberOfLines={1}>
+              Share
+            </Text>
           </Pressable>
 
           <Pressable
@@ -311,8 +518,8 @@ export default function Budgetpage() {
             accessibilityRole="button"
             accessibilityLabel="Toggle price sort order"
           >
-            <Ionicons name="swap-vertical" size={16} color={COLORS.accentLight} />
-            <Text style={styles.sortText}>
+            <Ionicons name="swap-vertical" size={15} color={COLORS.accentLight} />
+            <Text style={styles.sortText} numberOfLines={1}>
               Price: {highFirst ? "High → Low" : "Low → High"}
             </Text>
           </Pressable>
@@ -487,7 +694,6 @@ const makeStyles = (COLORS: Colors) =>
     pressed: { opacity: 0.85 },
     disabled: { opacity: 0.4 },
 
-    brand: { color: COLORS.accentLight, fontSize: 20, fontWeight: "700", letterSpacing: 3 },
     headerRow: {
       flexDirection: "row",
       alignItems: "center",
@@ -495,6 +701,7 @@ const makeStyles = (COLORS: Colors) =>
       marginTop: 6,
       marginBottom: 20,
     },
+    headerActions: { flexDirection: "row", alignItems: "center", gap: 10 },
     title: { color: COLORS.text, fontSize: 28, fontWeight: "700" },
     newBtn: {
       flexDirection: "row",
@@ -518,6 +725,21 @@ const makeStyles = (COLORS: Colors) =>
     listCard: { paddingVertical: 4 },
 
     label: { color: COLORS.muted, fontSize: 11, fontWeight: "700", letterSpacing: 1.5 },
+    chip: {
+      flexDirection: "row",
+      alignItems: "center",
+      alignSelf: "flex-start",
+      gap: 4,
+      maxWidth: "100%",
+      marginTop: 8,
+      paddingVertical: 4,
+      paddingHorizontal: 8,
+      borderRadius: 10,
+      backgroundColor: COLORS.background,
+      borderWidth: 1,
+      borderColor: COLORS.border,
+    },
+    chipText: { color: COLORS.accentLight, fontSize: 12, fontWeight: "600", flexShrink: 1 },
     budgetTop: { flexDirection: "row", alignItems: "center", gap: 12 },
     budgetValue: { color: COLORS.text, fontSize: 34, fontWeight: "700", marginTop: 6 },
     setBtn: {
@@ -549,25 +771,29 @@ const makeStyles = (COLORS: Colors) =>
     },
     vDivider: { width: 1, height: 32, backgroundColor: COLORS.border },
 
+    // Three buttons in one row: slightly tighter than before, and able to shrink on narrow phones
     sortRow: {
       flexDirection: "row",
       justifyContent: "space-between",
       alignItems: "center",
+      gap: 8,
       marginTop: 20,
       marginBottom: 12,
     },
     sortBtn: {
       flexDirection: "row",
       alignItems: "center",
-      gap: 6,
+      justifyContent: "center",
+      flexShrink: 1,
+      gap: 5,
       borderWidth: 1,
       borderColor: COLORS.border,
       backgroundColor: COLORS.card,
       borderRadius: 12,
       paddingVertical: 8,
-      paddingHorizontal: 12,
+      paddingHorizontal: 9,
     },
-    sortText: { color: COLORS.text, fontSize: 13, fontWeight: "600" },
+    sortText: { color: COLORS.text, fontSize: 12, fontWeight: "600", flexShrink: 1 },
 
     itemRow: { flexDirection: "row", alignItems: "center", paddingVertical: 14, gap: 12 },
     rowBorder: { borderTopWidth: 1, borderTopColor: COLORS.border },

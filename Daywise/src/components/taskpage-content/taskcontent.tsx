@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Alert,
+  Keyboard,
   KeyboardAvoidingView,
   Modal,
   Pressable,
@@ -24,17 +25,12 @@ import {
   type Task,
 } from "@/Database/db";
 import { syncTaskNotifications } from "@/notifications/notifications";
-import {
-  formatDateLong,
-  formatTime,
-  parseDate,
-  parseDateInput,
-  parseTimeInput,
-  toDateTime,
-} from "@/utils/datetime";
+import { formatDateLong, formatTime, parseDate, toDateTime } from "@/utils/datetime";
 import { useTheme } from "@/theme/themeProvider";
 import type { Colors } from "@/theme/themes";
+import { useWorkspace } from "@/context/WorkspaceContext";
 import BrandLogo from "../Brand_logo/Brandlogo";
+import WorkspaceButton from "../Workspace_button/workspacebutton";
 
 /* ───────────── Theme ───────────── */
 
@@ -47,6 +43,23 @@ function useThemed() {
 /* ───────────── Helpers ───────────── */
 
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const FULL_MONTHS = [
+  "January",
+  "February",
+  "March",
+  "April",
+  "May",
+  "June",
+  "July",
+  "August",
+  "September",
+  "October",
+  "November",
+  "December",
+];
+const WEEKDAYS = ["S", "M", "T", "W", "T", "F", "S"]; // week starts on Sunday
+const MIN_YEAR = 1970;
+const MAX_YEAR = 2100;
 const PRIORITIES: Priority[] = ["high", "medium", "low"];
 const PRIORITY_RANK: Record<Priority, number> = { high: 0, medium: 1, low: 2 };
 
@@ -65,6 +78,15 @@ const EMPTY_TEXT: Record<Filter, string> = {
   pending: "No pending tasks. You’re all caught up.",
   overdue: "No overdue tasks. You’re on track.",
 };
+
+function pad(n: number) {
+  return String(n).padStart(2, "0");
+}
+
+// "YYYY-MM-DD" from a year, a month (0-11) and a day
+function dateKey(y: number, m: number, d: number) {
+  return `${y}-${pad(m + 1)}-${pad(d)}`;
+}
 
 function dayDiff(s: string) {
   const today = new Date();
@@ -102,6 +124,8 @@ function matches(t: Task, filter: Filter, now: number) {
 export default function Taskcontent() {
   const insets = useSafeAreaInsets();
   const { colors: COLORS, styles } = useThemed();
+  // Tasks has its own workspace
+  const { taskWorkspaceId: workspaceId, taskWorkspaceName } = useWorkspace();
 
   const PRIORITY_COLOR: Record<Priority, string> = {
     high: COLORS.high,
@@ -110,7 +134,20 @@ export default function Taskcontent() {
   };
 
   const [tasks, setTasks] = useState<Task[]>([]);
-  const [filter, setFilter] = useState<Filter>("all");
+
+  // Filter resets to "all" whenever the workspace changes
+  const [filterState, setFilterState] = useState<{ workspaceId: number; value: Filter }>({
+    workspaceId,
+    value: "all",
+  });
+  const filter = filterState.workspaceId === workspaceId ? filterState.value : "all";
+  const setFilter = (value: Filter | ((current: Filter) => Filter)) => {
+    setFilterState((current) => {
+      const currentValue = current.workspaceId === workspaceId ? current.value : "all";
+      const nextValue = typeof value === "function" ? value(currentValue) : value;
+      return { workspaceId, value: nextValue };
+    });
+  };
 
   // Current time, refreshed so tasks turn overdue while the page is open
   const [now, setNow] = useState(() => Date.now());
@@ -119,10 +156,12 @@ export default function Taskcontent() {
   const [modalVisible, setModalVisible] = useState(false);
   const [editingId, setEditingId] = useState<number | null>(null);
   const [title, setTitle] = useState("");
-  const [due, setDue] = useState("");
-  const [dueTime, setDueTime] = useState("");
+  const [due, setDue] = useState(""); // "YYYY-MM-DD" or "" (no date)
+  const [dueTime, setDueTime] = useState(""); // "HH:MM" (24h) or "" (default 9am)
   const [priority, setPriority] = useState<Priority>("medium");
   const [error, setError] = useState("");
+  // Which popup is open on top of the form
+  const [picker, setPicker] = useState<"date" | "time" | null>(null);
 
   // Sort order: true = High → Low, false = Low → High
   const [highFirst, setHighFirst] = useState(true);
@@ -132,7 +171,7 @@ export default function Taskcontent() {
     return () => clearInterval(timer);
   }, []);
 
-  // Load from SQLite every time this page gains focus
+  // Reload when this page gains focus or the Tasks workspace changes
   useFocusEffect(
     useCallback(() => {
       let active = true;
@@ -145,8 +184,21 @@ export default function Taskcontent() {
       return () => {
         active = false;
       };
-    }, [])
+    }, [workspaceId])
   );
+
+  // Also reload right away when the workspace changes, even if the page stays open
+  useEffect(() => {
+    let active = true;
+    getTasks()
+      .then((rows) => {
+        if (active) setTasks(rows);
+      })
+      .catch((e) => console.error("Failed to load tasks", e));
+    return () => {
+      active = false;
+    };
+  }, [workspaceId]);
 
   const reload = async () => {
     const rows = await getTasks();
@@ -208,20 +260,66 @@ export default function Taskcontent() {
     setDueTime("");
     setPriority("medium");
     setError("");
+    setPicker(null);
     setModalVisible(true);
   };
 
   const openEdit = (t: Task) => {
     setEditingId(t.id);
     setTitle(t.title);
-    setDue(t.dueDate ? formatDateLong(t.dueDate) : "");
-    setDueTime(t.dueTime ? formatTime(t.dueTime) : "");
+    setDue(t.dueDate ?? "");
+    setDueTime(t.dueDate && t.dueTime ? t.dueTime : "");
     setPriority(t.priority);
     setError("");
+    setPicker(null);
     setModalVisible(true);
   };
 
-  const closeModal = () => setModalVisible(false);
+  const closeModal = () => {
+    setPicker(null);
+    setModalVisible(false);
+  };
+
+  /* ── Date and time popups ── */
+
+  const openDatePicker = () => {
+    Keyboard.dismiss();
+    setPicker("date");
+  };
+
+  const openTimePicker = () => {
+    if (!due) {
+      setError("Pick a due date first to set a time.");
+      return;
+    }
+    Keyboard.dismiss();
+    setPicker("time");
+  };
+
+  const pickDate = (key: string) => {
+    setDue(key);
+    setPicker(null);
+    if (error) setError("");
+  };
+
+  // A time needs a date, so clearing the date clears the time too
+  const clearDate = () => {
+    setDue("");
+    setDueTime("");
+    setPicker(null);
+    if (error) setError("");
+  };
+
+  const pickTime = (value: string) => {
+    setDueTime(value);
+    setPicker(null);
+    if (error) setError("");
+  };
+
+  const clearTime = () => {
+    setDueTime("");
+    setPicker(null);
+  };
 
   const save = async () => {
     const name = title.trim();
@@ -229,24 +327,8 @@ export default function Taskcontent() {
       setError("Give your task a title.");
       return;
     }
-    const dateText = due.trim();
-    const timeText = dueTime.trim();
-    const dueDate = dateText ? parseDateInput(dateText) : null;
-    const parsedTime = timeText ? parseTimeInput(timeText) : null;
-
-    if (dateText && !dueDate) {
-      setError("Date not recognized. Try December 23, 2026 or 2026-12-23.");
-      return;
-    }
-    if (timeText && !dueDate) {
-      setError("Add a due date to use a time.");
-      return;
-    }
-    if (timeText && !parsedTime) {
-      setError("Time not recognized. Try 9pm, 8:30am or 21:30.");
-      return;
-    }
-    const finalTime = dueDate ? parsedTime : null;
+    const dueDate = due || null;
+    const finalTime = dueDate && dueTime ? dueTime : null;
 
     const ok = await run(() =>
       editingId === null
@@ -276,7 +358,7 @@ export default function Taskcontent() {
       },
     ]);
 
-  // Deletes only the tasks currently shown
+  // Deletes only the tasks currently shown (and only in this workspace)
   const confirmDeleteShown = () => {
     const ids = visible.map((t) => t.id);
     if (ids.length === 0) return;
@@ -309,36 +391,47 @@ export default function Taskcontent() {
         showsVerticalScrollIndicator={false}
       >
         {/* Header */}
-        <BrandLogo/>
+        <BrandLogo />
         <View style={styles.headerRow}>
           <Text style={styles.title}>Tasks</Text>
-          <Pressable
-            onPress={openAdd}
-            style={({ pressed }) => [styles.newBtn, pressed && styles.pressed]}
-            accessibilityRole="button"
-            accessibilityLabel="Add new task"
-          >
-            <Ionicons name="add" size={20} color={COLORS.activeText} />
-            <Text style={styles.newBtnText}>New task</Text>
-          </Pressable>
+          <View style={styles.headerActions}>
+            <WorkspaceButton scope="tasks" />
+            <Pressable
+              onPress={openAdd}
+              style={({ pressed }) => [styles.newBtn, pressed && styles.pressed]}
+              accessibilityRole="button"
+              accessibilityLabel="Add new task"
+            >
+              <Ionicons name="add" size={20} color={COLORS.activeText} />
+              <Text style={styles.newBtnText}>New task</Text>
+            </Pressable>
+          </View>
         </View>
 
-        {/* Category boxes */}
+        {/* Category boxes, with the workspace chip inside */}
         <View style={[styles.card, styles.statsCard]}>
-          {FILTERS.map((f) => (
-            <Stat
-              key={f.key}
-              label={f.label}
-              hint={f.hint}
-              value={stats[f.key]}
-              selected={filter === f.key}
-              danger={f.key === "overdue" && stats.overdue > 0}
-              onPress={() => {
-                setNow(Date.now());
-                selectFilter(f.key);
-              }}
-            />
-          ))}
+          <View style={styles.chip}>
+            <Ionicons name="checkbox-outline" size={12} color={COLORS.accentLight} />
+            <Text style={styles.chipText} numberOfLines={1}>
+              {taskWorkspaceName}
+            </Text>
+          </View>
+          <View style={styles.statsRow}>
+            {FILTERS.map((f) => (
+              <Stat
+                key={f.key}
+                label={f.label}
+                hint={f.hint}
+                value={stats[f.key]}
+                selected={filter === f.key}
+                danger={f.key === "overdue" && stats.overdue > 0}
+                onPress={() => {
+                  setNow(Date.now());
+                  selectFilter(f.key);
+                }}
+              />
+            ))}
+          </View>
         </View>
 
         {/* Delete shown + Sort */}
@@ -442,7 +535,11 @@ export default function Taskcontent() {
         transparent
         animationType="slide"
         statusBarTranslucent
-        onRequestClose={closeModal}
+        onRequestClose={() => {
+          // Back button closes an open popup first, then the form
+          if (picker) setPicker(null);
+          else closeModal();
+        }}
       >
         <KeyboardAvoidingView behavior="padding" style={styles.modalRoot}>
           <Pressable style={styles.backdrop} onPress={closeModal} />
@@ -464,31 +561,42 @@ export default function Taskcontent() {
             />
 
             <Text style={styles.fieldLabel}>DUE DATE</Text>
-            <TextInput
-              value={due}
-              onChangeText={(v) => {
-                setDue(v);
-                if (error) setError("");
-              }}
-              placeholder="December 23, 2026 (optional)"
-              placeholderTextColor={COLORS.muted}
-              style={styles.input}
-              maxLength={20}
-            />
+            <Pressable
+              onPress={openDatePicker}
+              style={({ pressed }) => [styles.field, pressed && styles.pressed]}
+              accessibilityRole="button"
+              accessibilityLabel={due ? `Due date ${formatDateLong(due)}. Change` : "Pick a due date"}
+            >
+              <Text
+                style={[styles.fieldText, !due && styles.fieldPlaceholder]}
+                numberOfLines={1}
+              >
+                {due ? formatDateLong(due) : "Select a date (optional)"}
+              </Text>
+              <Ionicons name="calendar-outline" size={18} color={COLORS.accentLight} />
+            </Pressable>
 
             <Text style={styles.fieldLabel}>DUE TIME</Text>
-            <TextInput
-              value={dueTime}
-              onChangeText={(v) => {
-                setDueTime(v);
-                if (error) setError("");
-              }}
-              placeholder="9pm, 8:30am or 21:30 (default 9am)"
-              placeholderTextColor={COLORS.muted}
-              style={styles.input}
-              autoCapitalize="none"
-              maxLength={8}
-            />
+            <Pressable
+              onPress={openTimePicker}
+              style={({ pressed }) => [styles.field, !due && styles.fieldOff, pressed && styles.pressed]}
+              accessibilityRole="button"
+              accessibilityLabel={
+                dueTime ? `Due time ${formatTime(dueTime)}. Change` : "Pick a due time"
+              }
+            >
+              <Text
+                style={[styles.fieldText, !dueTime && styles.fieldPlaceholder]}
+                numberOfLines={1}
+              >
+                {dueTime
+                  ? formatTime(dueTime)
+                  : due
+                    ? "Select a time (default 9am)"
+                    : "Pick a date first"}
+              </Text>
+              <Ionicons name="time-outline" size={18} color={COLORS.accentLight} />
+            </Pressable>
 
             <Text style={styles.fieldLabel}>PRIORITY</Text>
             <View style={styles.segment}>
@@ -521,8 +629,337 @@ export default function Taskcontent() {
               </Pressable>
             </View>
           </View>
+
+          {/* Date / time popup, drawn over the form inside the same modal */}
+          {picker ? (
+            <View style={styles.popupRoot}>
+              <Pressable style={styles.popupBackdrop} onPress={() => setPicker(null)} />
+              <View style={styles.popup}>
+                {picker === "date" ? (
+                  <CalendarPopup value={due} onPick={pickDate} onClear={clearDate} />
+                ) : (
+                  <TimePopup value={dueTime} onPick={pickTime} onClear={clearTime} />
+                )}
+              </View>
+            </View>
+          ) : null}
         </KeyboardAvoidingView>
       </Modal>
+    </View>
+  );
+}
+
+/* ───────────── Calendar popup ───────────── */
+
+function clampYear(y: number) {
+  return Math.min(MAX_YEAR, Math.max(MIN_YEAR, y));
+}
+
+type OptionGridProps = {
+  options: number[];
+  selected: number;
+  perRow: number;
+  label: (n: number) => string;
+  onSelect: (n: number) => void;
+};
+
+// A grid of tappable options (months, hours, minutes)
+function OptionGrid({ options, selected, perRow, label, onSelect }: OptionGridProps) {
+  const { styles } = useThemed();
+  const rows: number[][] = [];
+  for (let i = 0; i < options.length; i += perRow) rows.push(options.slice(i, i + perRow));
+  return (
+    <View style={styles.gridWrap}>
+      {rows.map((row, r) => (
+        <View key={r} style={styles.gridRow}>
+          {row.map((n) => {
+            const on = n === selected;
+            return (
+              <Pressable
+                key={n}
+                onPress={() => onSelect(n)}
+                style={[styles.gridBtn, on && styles.gridBtnOn]}
+                accessibilityRole="button"
+                accessibilityState={{ selected: on }}
+              >
+                <Text style={[styles.gridText, on && styles.gridTextOn]}>{label(n)}</Text>
+              </Pressable>
+            );
+          })}
+        </View>
+      ))}
+    </View>
+  );
+}
+
+type CalendarProps = {
+  value: string; // "YYYY-MM-DD" or ""
+  onPick: (key: string) => void;
+  onClear: () => void;
+};
+
+function CalendarPopup({ value, onPick, onClear }: CalendarProps) {
+  const { colors: COLORS, styles } = useThemed();
+
+  // Opens on the saved date's month, or on the current month
+  const [view, setView] = useState(() => {
+    const [y, m] = value.split("-").map(Number);
+    if (Number.isFinite(y) && Number.isFinite(m) && m >= 1 && m <= 12) {
+      return { y: clampYear(y), m: m - 1 };
+    }
+    const t = new Date();
+    return { y: t.getFullYear(), m: t.getMonth() };
+  });
+  // false = days of the month, true = choose a month and year
+  const [choosing, setChoosing] = useState(false);
+
+  const shiftMonth = (delta: number) => {
+    setView((v) => {
+      const idx = v.y * 12 + v.m + delta;
+      const y = Math.floor(idx / 12);
+      if (y < MIN_YEAR || y > MAX_YEAR) return v;
+      return { y, m: idx - y * 12 };
+    });
+  };
+
+  const shiftYear = (delta: number) => {
+    setView((v) => {
+      const y = v.y + delta;
+      if (y < MIN_YEAR || y > MAX_YEAR) return v;
+      return { y, m: v.m };
+    });
+  };
+
+  const today = new Date();
+  const todayKey = dateKey(today.getFullYear(), today.getMonth(), today.getDate());
+
+  const firstDay = new Date(view.y, view.m, 1).getDay(); // 0 = Sunday
+  const daysInMonth = new Date(view.y, view.m + 1, 0).getDate();
+  const cells: (number | null)[] = [];
+  for (let i = 0; i < firstDay; i++) cells.push(null);
+  for (let d = 1; d <= daysInMonth; d++) cells.push(d);
+  while (cells.length % 7 !== 0) cells.push(null);
+  const weeks: (number | null)[][] = [];
+  for (let i = 0; i < cells.length; i += 7) weeks.push(cells.slice(i, i + 7));
+
+  return (
+    <View>
+      {/* Month and year header */}
+      <View style={styles.calHeader}>
+        <Pressable
+          onPress={() => (choosing ? shiftYear(-1) : shiftMonth(-1))}
+          hitSlop={8}
+          style={styles.calNav}
+          accessibilityRole="button"
+          accessibilityLabel={choosing ? "Previous year" : "Previous month"}
+        >
+          <Ionicons name="chevron-back" size={20} color={COLORS.text} />
+        </Pressable>
+
+        <Pressable
+          onPress={() => setChoosing((c) => !c)}
+          style={styles.calTitle}
+          accessibilityRole="button"
+          accessibilityLabel="Choose month and year"
+        >
+          <Text style={styles.calTitleText}>
+            {choosing ? String(view.y) : `${FULL_MONTHS[view.m]} ${view.y}`}
+          </Text>
+          <Ionicons
+            name={choosing ? "chevron-up" : "chevron-down"}
+            size={16}
+            color={COLORS.accentLight}
+          />
+        </Pressable>
+
+        <Pressable
+          onPress={() => (choosing ? shiftYear(1) : shiftMonth(1))}
+          hitSlop={8}
+          style={styles.calNav}
+          accessibilityRole="button"
+          accessibilityLabel={choosing ? "Next year" : "Next month"}
+        >
+          <Ionicons name="chevron-forward" size={20} color={COLORS.text} />
+        </Pressable>
+      </View>
+
+      {choosing ? (
+        <OptionGrid
+          options={[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]}
+          selected={view.m}
+          perRow={3}
+          label={(n) => MONTHS[n]}
+          onSelect={(n) => {
+            setView((v) => ({ y: v.y, m: n }));
+            setChoosing(false);
+          }}
+        />
+      ) : (
+        <View>
+          <View style={styles.weekRow}>
+            {WEEKDAYS.map((w, i) => (
+              <Text key={i} style={styles.weekText}>
+                {w}
+              </Text>
+            ))}
+          </View>
+          {weeks.map((week, r) => (
+            <View key={r} style={styles.dayRow}>
+              {week.map((d, c) => {
+                if (d === null) return <View key={c} style={styles.dayCell} />;
+                const key = dateKey(view.y, view.m, d);
+                const selected = key === value;
+                const isToday = key === todayKey;
+                return (
+                  <Pressable
+                    key={c}
+                    onPress={() => onPick(key)}
+                    style={styles.dayCell}
+                    accessibilityRole="button"
+                    accessibilityState={{ selected }}
+                    accessibilityLabel={`${FULL_MONTHS[view.m]} ${d}, ${view.y}${isToday ? ", today" : ""}`}
+                  >
+                    <View
+                      style={[
+                        styles.dayCircle,
+                        isToday && !selected && styles.dayCircleToday,
+                        selected && styles.dayCircleOn,
+                      ]}
+                    >
+                      <Text style={[styles.dayText, selected && styles.dayTextOn]}>{d}</Text>
+                    </View>
+                  </Pressable>
+                );
+              })}
+            </View>
+          ))}
+        </View>
+      )}
+
+      <View style={styles.popupActions}>
+        <Pressable onPress={onClear} style={[styles.btn, styles.btnGhost]}>
+          <Text style={styles.btnGhostText}>Clear</Text>
+        </Pressable>
+        <Pressable onPress={() => onPick(todayKey)} style={[styles.btn, styles.btnPrimary]}>
+          <Text style={styles.btnPrimaryText}>Today</Text>
+        </Pressable>
+      </View>
+    </View>
+  );
+}
+
+/* ───────────── Time popup ───────────── */
+
+type TimeProps = {
+  value: string; // "HH:MM" (24h) or "" (starts at 9:00 AM)
+  onPick: (value: string) => void;
+  onClear: () => void;
+};
+
+const HOURS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+const MINUTES = [0, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55];
+
+function TimePopup({ value, onPick, onClear }: TimeProps) {
+  const { colors: COLORS, styles } = useThemed();
+
+  const [initial] = useState(() => {
+    let h24 = 9;
+    let min = 0;
+    const m = /^(\d{1,2}):(\d{2})$/.exec(value);
+    if (m) {
+      const h = Number(m[1]);
+      const mi = Number(m[2]);
+      if (h <= 23 && mi <= 59) {
+        h24 = h;
+        min = mi;
+      }
+    }
+    return { hour: h24 % 12 || 12, minute: min, pm: h24 >= 12 };
+  });
+  const [hour, setHour] = useState(initial.hour); // 1-12
+  const [minute, setMinute] = useState(initial.minute); // 0-59
+  const [pm, setPm] = useState(initial.pm);
+
+  // Fine adjustment: one minute at a time, wrapping around
+  const stepMinute = (delta: number) => setMinute((m) => (m + delta + 60) % 60);
+
+  const confirm = () => {
+    const h24 = (hour % 12) + (pm ? 12 : 0);
+    onPick(`${pad(h24)}:${pad(minute)}`);
+  };
+
+  return (
+    <View>
+      <Text style={styles.popupLabel}>SET DUE TIME</Text>
+
+      {/* Selected time, with 1-minute steps */}
+      <View style={styles.timeRow}>
+        <Pressable
+          onPress={() => stepMinute(-1)}
+          hitSlop={8}
+          style={styles.stepBtn}
+          accessibilityRole="button"
+          accessibilityLabel="One minute earlier"
+        >
+          <Ionicons name="remove" size={20} color={COLORS.text} />
+        </Pressable>
+        <Text style={styles.timeBig}>
+          {hour}:{pad(minute)} {pm ? "PM" : "AM"}
+        </Text>
+        <Pressable
+          onPress={() => stepMinute(1)}
+          hitSlop={8}
+          style={styles.stepBtn}
+          accessibilityRole="button"
+          accessibilityLabel="One minute later"
+        >
+          <Ionicons name="add" size={20} color={COLORS.text} />
+        </Pressable>
+      </View>
+
+      <Text style={styles.popupLabel}>HOUR</Text>
+      <OptionGrid
+        options={HOURS}
+        selected={hour}
+        perRow={6}
+        label={(n) => String(n)}
+        onSelect={setHour}
+      />
+
+      <Text style={styles.popupLabel}>MINUTE</Text>
+      <OptionGrid
+        options={MINUTES}
+        selected={minute}
+        perRow={6}
+        label={(n) => pad(n)}
+        onSelect={setMinute}
+      />
+
+      <View style={[styles.segment, styles.ampm]}>
+        {[false, true].map((isPm) => {
+          const on = pm === isPm;
+          return (
+            <Pressable
+              key={isPm ? "pm" : "am"}
+              onPress={() => setPm(isPm)}
+              style={[styles.segItem, on && styles.segItemOn]}
+              accessibilityRole="button"
+              accessibilityState={{ selected: on }}
+            >
+              <Text style={[styles.segText, on && styles.segTextOn]}>{isPm ? "PM" : "AM"}</Text>
+            </Pressable>
+          );
+        })}
+      </View>
+
+      <View style={styles.popupActions}>
+        <Pressable onPress={onClear} style={[styles.btn, styles.btnGhost]}>
+          <Text style={styles.btnGhostText}>Clear</Text>
+        </Pressable>
+        <Pressable onPress={confirm} style={[styles.btn, styles.btnPrimary]}>
+          <Text style={styles.btnPrimaryText}>Set time</Text>
+        </Pressable>
+      </View>
     </View>
   );
 }
@@ -571,7 +1008,6 @@ const makeStyles = (COLORS: Colors) =>
     pressed: { opacity: 0.85 },
     disabled: { opacity: 0.4 },
 
-    brand: { color: COLORS.accentLight, fontSize: 20, fontWeight: "700", letterSpacing: 3 },
     headerRow: {
       flexDirection: "row",
       alignItems: "center",
@@ -579,6 +1015,7 @@ const makeStyles = (COLORS: Colors) =>
       marginTop: 6,
       marginBottom: 20,
     },
+    headerActions: { flexDirection: "row", alignItems: "center", gap: 10 },
     title: { color: COLORS.text, fontSize: 28, fontWeight: "700" },
     newBtn: {
       flexDirection: "row",
@@ -600,7 +1037,24 @@ const makeStyles = (COLORS: Colors) =>
       paddingHorizontal: 16,
     },
 
-    statsCard: { flexDirection: "row", gap: 4, paddingVertical: 8, paddingHorizontal: 8 },
+    statsCard: { paddingVertical: 8, paddingHorizontal: 8 },
+    statsRow: { flexDirection: "row", gap: 4, marginTop: 6 },
+    chip: {
+      flexDirection: "row",
+      alignItems: "center",
+      alignSelf: "flex-start",
+      gap: 4,
+      maxWidth: "100%",
+      marginTop: 4,
+      marginLeft: 4,
+      paddingVertical: 4,
+      paddingHorizontal: 8,
+      borderRadius: 10,
+      backgroundColor: COLORS.background,
+      borderWidth: 1,
+      borderColor: COLORS.border,
+    },
+    chipText: { color: COLORS.accentLight, fontSize: 12, fontWeight: "600", flexShrink: 1 },
     stat: {
       flex: 1,
       alignItems: "center",
@@ -710,6 +1164,24 @@ const makeStyles = (COLORS: Colors) =>
       color: COLORS.text,
       fontSize: 15,
     },
+
+    // Tap-only date and time fields (look like inputs)
+    field: {
+      flexDirection: "row",
+      alignItems: "center",
+      justifyContent: "space-between",
+      gap: 10,
+      backgroundColor: COLORS.background,
+      borderWidth: 1,
+      borderColor: COLORS.border,
+      borderRadius: 14,
+      paddingHorizontal: 14,
+      paddingVertical: 12,
+    },
+    fieldOff: { opacity: 0.6 },
+    fieldText: { flex: 1, color: COLORS.text, fontSize: 15 },
+    fieldPlaceholder: { color: COLORS.muted },
+
     segment: {
       flexDirection: "row",
       backgroundColor: COLORS.background,
@@ -730,4 +1202,118 @@ const makeStyles = (COLORS: Colors) =>
     btnGhostText: { color: COLORS.text, fontSize: 15, fontWeight: "600" },
     btnPrimary: { backgroundColor: COLORS.accent },
     btnPrimaryText: { color: COLORS.activeText, fontSize: 15, fontWeight: "700" },
+
+    /* Date / time popup */
+    popupRoot: {
+      position: "absolute",
+      top: 0,
+      right: 0,
+      bottom: 0,
+      left: 0,
+      justifyContent: "center",
+      paddingHorizontal: 20,
+    },
+    popupBackdrop: {
+      position: "absolute",
+      top: 0,
+      right: 0,
+      bottom: 0,
+      left: 0,
+      backgroundColor: "rgba(0,0,0,0.55)",
+    },
+    popup: {
+      width: "100%",
+      maxWidth: 360,
+      alignSelf: "center",
+      backgroundColor: COLORS.card,
+      borderRadius: 22,
+      borderWidth: 1,
+      borderColor: COLORS.border,
+      padding: 16,
+    },
+    popupLabel: {
+      color: COLORS.muted,
+      fontSize: 11,
+      fontWeight: "700",
+      letterSpacing: 1.5,
+      marginTop: 12,
+      marginBottom: 8,
+    },
+    popupActions: { flexDirection: "row", gap: 10, marginTop: 16 },
+
+    /* Calendar */
+    calHeader: { flexDirection: "row", alignItems: "center", justifyContent: "space-between" },
+    calNav: {
+      width: 36,
+      height: 36,
+      borderRadius: 12,
+      alignItems: "center",
+      justifyContent: "center",
+    },
+    calTitle: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 6,
+      paddingVertical: 8,
+      paddingHorizontal: 12,
+    },
+    calTitleText: { color: COLORS.text, fontSize: 16, fontWeight: "700" },
+    weekRow: { flexDirection: "row", marginTop: 10, marginBottom: 4 },
+    weekText: {
+      flex: 1,
+      textAlign: "center",
+      color: COLORS.muted,
+      fontSize: 11,
+      fontWeight: "700",
+    },
+    dayRow: { flexDirection: "row" },
+    dayCell: { flex: 1, height: 40, alignItems: "center", justifyContent: "center" },
+    dayCircle: {
+      width: 34,
+      height: 34,
+      borderRadius: 17,
+      alignItems: "center",
+      justifyContent: "center",
+      borderWidth: 1.5,
+      borderColor: "transparent",
+    },
+    dayCircleToday: { borderColor: COLORS.accent },
+    dayCircleOn: { backgroundColor: COLORS.accent, borderColor: COLORS.accent },
+    dayText: { color: COLORS.text, fontSize: 14, fontWeight: "600" },
+    dayTextOn: { color: COLORS.activeText, fontWeight: "700" },
+
+    /* Option grids (months, hours, minutes) */
+    gridWrap: { gap: 8 },
+    gridRow: { flexDirection: "row", gap: 8 },
+    gridBtn: {
+      flex: 1,
+      alignItems: "center",
+      paddingVertical: 10,
+      borderRadius: 10,
+      borderWidth: 1,
+      borderColor: COLORS.border,
+      backgroundColor: COLORS.background,
+    },
+    gridBtnOn: { backgroundColor: COLORS.accent, borderColor: COLORS.accent },
+    gridText: { color: COLORS.text, fontSize: 14, fontWeight: "600" },
+    gridTextOn: { color: COLORS.activeText, fontWeight: "700" },
+
+    /* Time */
+    timeRow: {
+      flexDirection: "row",
+      alignItems: "center",
+      justifyContent: "space-between",
+    },
+    timeBig: { color: COLORS.text, fontSize: 32, fontWeight: "700" },
+    stepBtn: {
+      width: 40,
+      height: 40,
+      borderRadius: 12,
+      borderWidth: 1,
+      borderColor: COLORS.border,
+      backgroundColor: COLORS.background,
+      alignItems: "center",
+      justifyContent: "center",
+    },
+    ampm: { marginTop: 12 },
   });

@@ -2,6 +2,7 @@ import { useCallback, useState } from "react";
 import { View } from "react-native";
 import { Stack } from "expo-router";
 import { ThemeProvider, useTheme } from "@/theme/themeProvider";
+import { WorkspaceProvider } from "@/context/WorkspaceContext";
 import { useTaskNotifications } from "@/notifications/notifications";
 import Intro from "@/components/App_Intro/intro";
 
@@ -25,7 +26,9 @@ export default function RootLayout() {
   return (
     <ThemeProvider>
       <View style={{ flex: 1 }}>
-        <RootStack />
+        <WorkspaceProvider>
+          <RootStack />
+        </WorkspaceProvider>
         {showIntro && <Intro onFinish={handleFinish} />}
       </View>
     </ThemeProvider>

@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { useFocusEffect } from "expo-router";
 import { Ionicons } from "@expo/vector-icons";
@@ -7,7 +7,9 @@ import { getBudget, getBudgetItems, getTasks, type BudgetItem, type Task } from 
 import { formatTime, parseDate, toDateTime } from "@/utils/datetime";
 import { useTheme } from "@/theme/themeProvider";
 import type { Colors } from "@/theme/themes";
+import { useWorkspace } from "@/context/WorkspaceContext";
 import BrandLogo from "../Brand_logo/Brandlogo";
+
 /* ───────────── Data ───────────── */
 
 type DashboardData = {
@@ -18,10 +20,12 @@ type DashboardData = {
 
 const EMPTY: DashboardData = { tasks: [], budget: 0, items: [] };
 
-// Reloads from SQLite every time the Dashboard tab gains focus
-function useDashboardData() {
+// Reloads from SQLite when the Dashboard gains focus or either workspace changes.
+// Tasks follow the Tasks workspace, budget follows the Budget workspace.
+function useDashboardData(taskWorkspaceId: number, budgetWorkspaceId: number) {
   const [data, setData] = useState<DashboardData>(EMPTY);
 
+  // Reload when the Dashboard gains focus
   useFocusEffect(
     useCallback(() => {
       let active = true;
@@ -33,25 +37,53 @@ function useDashboardData() {
       return () => {
         active = false;
       };
-    }, [])
+    }, [taskWorkspaceId, budgetWorkspaceId])
   );
+
+  // Also reload right away when either workspace changes, even if the page stays open
+  useEffect(() => {
+    let active = true;
+    Promise.all([getTasks(), getBudget(), getBudgetItems()])
+      .then(([tasks, budget, items]) => {
+        if (active) setData({ tasks, budget, items });
+      })
+      .catch((e) => console.error("Failed to load dashboard", e));
+    return () => {
+      active = false;
+    };
+  }, [taskWorkspaceId, budgetWorkspaceId]);
 
   return data;
 }
 
 /* ───────────── Theme ───────────── */
 
+// One blue for every icon on this page (a touch softer in dark mode).
+// To change the icon color, edit these two lines.
+const ICON_LIGHT = "#264ff2";
+const ICON_DARK = "#264ff2e3";
+
 function useThemed() {
   const { colors, mode, toggle } = useTheme();
   const styles = useMemo(() => makeStyles(colors), [colors]);
-  return { colors, mode, toggle, styles };
+  const iconColor = mode === "dark" ? ICON_DARK : ICON_LIGHT;
+  return { colors, mode, toggle, styles, iconColor };
 }
 
 /* ───────────── Helpers ───────────── */
 
+type IconName = keyof typeof Ionicons.glyphMap;
+
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 const DAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
 const BLOCKS = 10;
+
+// Priority shown as a shape, so no extra colors are needed
+const PRIORITY_ICON: Record<Task["priority"], IconName> = {
+  high: "arrow-up",
+  medium: "remove",
+  low: "arrow-down",
+};
 
 function dayDiff(s: string) {
   const today = new Date();
@@ -105,21 +137,54 @@ function BlockBar({ ratio, color }: { ratio: number; color: string }) {
   );
 }
 
-function SectionTitle({ title, hint }: { title: string; hint?: string }) {
-  const { styles } = useThemed();
+function SectionTitle({ icon, title, hint }: { icon: IconName; title: string; hint?: string }) {
+  const { styles, iconColor } = useThemed();
   return (
     <View style={styles.sectionHead}>
-      <Text style={styles.sectionTitle}>{title}</Text>
-      {hint ? <Text style={styles.sectionHint}>{hint}</Text> : null}
+      <View style={styles.titleRow}>
+        <Ionicons name={icon} size={18} color={iconColor} />
+        <Text style={styles.sectionTitle}>{title}</Text>
+      </View>
+      {hint ? (
+        <Text style={[styles.sectionHint, styles.hintFlex]} numberOfLines={1}>
+          {hint}
+        </Text>
+      ) : null}
     </View>
   );
 }
 
-function Empty({ text }: { text: string }) {
-  const { styles } = useThemed();
+function Empty({ icon, text }: { icon: IconName; text: string }) {
+  const { styles, iconColor } = useThemed();
   return (
     <View style={styles.card}>
+      <View style={styles.emptyIcon}>
+        <Ionicons name={icon} size={26} color={iconColor} />
+      </View>
       <Text style={styles.emptyText}>{text}</Text>
+    </View>
+  );
+}
+
+// Small rounded badge that holds an icon at the start of a row
+function IconBadge({ icon }: { icon: IconName }) {
+  const { styles, iconColor } = useThemed();
+  return (
+    <View style={styles.badge}>
+      <Ionicons name={icon} size={15} color={iconColor} />
+    </View>
+  );
+}
+
+// Small chip showing which workspace a box is using
+function WorkspaceChip({ icon, label }: { icon: IconName; label: string }) {
+  const { styles, iconColor } = useThemed();
+  return (
+    <View style={styles.chip}>
+      <Ionicons name={icon} size={12} color={iconColor} />
+      <Text style={styles.chipText} numberOfLines={1}>
+        {label}
+      </Text>
     </View>
   );
 }
@@ -128,8 +193,10 @@ function Empty({ text }: { text: string }) {
 
 export default function Dashboard() {
   const insets = useSafeAreaInsets();
-  const { colors: COLORS, mode, toggle, styles } = useThemed();
-  const { tasks, budget, items } = useDashboardData();
+  const { colors: COLORS, mode, toggle, styles, iconColor } = useThemed();
+  const { taskWorkspaceId, budgetWorkspaceId, taskWorkspaceName, budgetWorkspaceName } =
+    useWorkspace();
+  const { tasks, budget, items } = useDashboardData(taskWorkspaceId, budgetWorkspaceId);
 
   const taskStats = useMemo(() => {
     const pending = tasks.filter((t) => !t.completed);
@@ -177,11 +244,13 @@ export default function Dashboard() {
       showsVerticalScrollIndicator={false}
     >
       {/* Header */}
-       <BrandLogo/>
+      <BrandLogo />
       <View style={styles.dateRow}>
-        <Text style={styles.date} numberOfLines={1} adjustsFontSizeToFit>
-          {dateText}
-        </Text>
+        <View style={styles.flex}>
+          <Text style={styles.date} numberOfLines={1} adjustsFontSizeToFit>
+            {dateText}
+          </Text>
+        </View>
         <Pressable
           onPress={toggle}
           hitSlop={8}
@@ -192,7 +261,7 @@ export default function Dashboard() {
           <Ionicons
             name={isDark ? "sunny-outline" : "moon-outline"}
             size={20}
-            color={COLORS.accentLight}
+            color={iconColor}
           />
         </Pressable>
       </View>
@@ -200,7 +269,11 @@ export default function Dashboard() {
       {/* Summary row */}
       <View style={styles.row}>
         <View style={[styles.card, styles.summary]}>
-          <Text style={styles.label}>TASKS</Text>
+          <View style={styles.labelRow}>
+            <Ionicons name="checkmark-done-outline" size={14} color={iconColor} />
+            <Text style={styles.label}>TASKS</Text>
+          </View>
+          <WorkspaceChip icon="checkbox-outline" label={taskWorkspaceName} />
           <View style={styles.bigRow}>
             <Text style={styles.big}>{taskStats.pending}</Text>
             <Text style={styles.bigUnit}>pending</Text>
@@ -222,7 +295,11 @@ export default function Dashboard() {
         </View>
 
         <View style={[styles.card, styles.summary]}>
-          <Text style={styles.label}>BUDGET LEFT</Text>
+          <View style={styles.labelRow}>
+            <Ionicons name="cash-outline" size={14} color={iconColor} />
+            <Text style={styles.label}>BUDGET LEFT</Text>
+          </View>
+          <WorkspaceChip icon="wallet-outline" label={budgetWorkspaceName} />
           <Text
             style={[styles.big, styles.bigMoney, over && { color: COLORS.high }]}
             numberOfLines={1}
@@ -243,24 +320,35 @@ export default function Dashboard() {
       </View>
 
       {/* TASK */}
-      <SectionTitle title="Pending Task" hint={`${taskStats.pending} open`} />
+      <SectionTitle
+        icon="list-outline"
+        title="Pending Task"
+        hint={`${taskStats.pending} open · ${taskWorkspaceName}`}
+      />
       {taskStats.upNext.length === 0 ? (
-        <Empty text="No pending tasks. Nice and clear." />
+        <Empty
+          icon="checkmark-circle-outline"
+          text={`No pending tasks in ${taskWorkspaceName}. Nice and clear.`}
+        />
       ) : (
         <View style={styles.card}>
           {taskStats.upNext.map((t, i) => {
             const late = isLate(t);
             return (
               <View key={t.id} style={[styles.taskRow, i > 0 && styles.rowBorder]}>
+                <IconBadge icon={PRIORITY_ICON[t.priority]} />
                 <View style={styles.flex}>
                   <Text style={styles.itemTitle} numberOfLines={1}>
                     {t.title}
                   </Text>
                   <Text style={styles.itemSub}>{t.priority} priority</Text>
                 </View>
-                <Text style={[styles.due, late && { color: COLORS.high }]}>
-                  {dueLabel(t.dueDate, t.dueTime)}
-                </Text>
+                <View style={styles.dueWrap}>
+                  {late ? <Ionicons name="alarm-outline" size={14} color={iconColor} /> : null}
+                  <Text style={[styles.due, late && { color: COLORS.high }]}>
+                    {dueLabel(t.dueDate, t.dueTime)}
+                  </Text>
+                </View>
               </View>
             );
           })}
@@ -268,9 +356,13 @@ export default function Dashboard() {
       )}
 
       {/* Biggest expenses */}
-      <SectionTitle title="Biggest expenses" hint="Top 4" />
+      <SectionTitle
+        icon="trending-up-outline"
+        title="Biggest expenses"
+        hint={`Top 4 · ${budgetWorkspaceName}`}
+      />
       {budgetStats.biggest.length === 0 ? (
-        <Empty text="No budget items yet." />
+        <Empty icon="receipt-outline" text={`No expenses yet in ${budgetWorkspaceName}.`} />
       ) : (
         <View style={styles.card}>
           {budgetStats.biggest.map((it, i) => {
@@ -278,6 +370,7 @@ export default function Dashboard() {
             return (
               <View key={it.id} style={[styles.catRow, i > 0 && { marginTop: 14 }]}>
                 <View style={styles.catHead}>
+                  <IconBadge icon="pricetag-outline" />
                   <Text style={[styles.itemTitle, styles.flex]} numberOfLines={1}>
                     {it.name}
                   </Text>
@@ -293,13 +386,14 @@ export default function Dashboard() {
       )}
 
       {/* Recently added */}
-      <SectionTitle title="Recently added" />
+      <SectionTitle icon="time-outline" title="Recently added" hint={budgetWorkspaceName} />
       {budgetStats.recent.length === 0 ? (
-        <Empty text="No budget items yet." />
+        <Empty icon="time-outline" text={`No budget items yet in ${budgetWorkspaceName}.`} />
       ) : (
         <View style={styles.card}>
           {budgetStats.recent.map((it, i) => (
             <View key={it.id} style={[styles.txRow, i > 0 && styles.rowBorder]}>
+              <IconBadge icon="pricetag-outline" />
               <Text style={[styles.itemTitle, styles.flex]} numberOfLines={1}>
                 {it.name}
               </Text>
@@ -321,7 +415,6 @@ const makeStyles = (COLORS: Colors) =>
     flex: { flex: 1 },
     pressed: { opacity: 0.85 },
 
-    brand: { color: COLORS.accentLight, fontSize: 20, fontWeight: "700", letterSpacing: 3 },
     dateRow: {
       flexDirection: "row",
       alignItems: "center",
@@ -330,7 +423,25 @@ const makeStyles = (COLORS: Colors) =>
       marginTop: 6,
       marginBottom: 20,
     },
-    date: { flex: 1, color: COLORS.text, fontSize: 28, fontWeight: "700" },
+    date: { color: COLORS.text, fontSize: 28, fontWeight: "700" },
+
+    // Workspace chip inside each summary box
+    chip: {
+      flexDirection: "row",
+      alignItems: "center",
+      alignSelf: "flex-start",
+      gap: 4,
+      maxWidth: "100%",
+      marginTop: 8,
+      paddingVertical: 4,
+      paddingHorizontal: 8,
+      borderRadius: 10,
+      backgroundColor: COLORS.background,
+      borderWidth: 1,
+      borderColor: COLORS.border,
+    },
+    chipText: { color: COLORS.accentLight, fontSize: 12, fontWeight: "600", flexShrink: 1 },
+
     themeBtn: {
       width: 42,
       height: 42,
@@ -352,6 +463,7 @@ const makeStyles = (COLORS: Colors) =>
     },
     summary: { flex: 1 },
 
+    labelRow: { flexDirection: "row", alignItems: "center", gap: 6 },
     label: { color: COLORS.muted, fontSize: 11, fontWeight: "700", letterSpacing: 1.5 },
     bigRow: { flexDirection: "row", alignItems: "baseline", gap: 6, marginTop: 10 },
     big: { color: COLORS.text, fontSize: 38, fontWeight: "700" },
@@ -370,26 +482,49 @@ const makeStyles = (COLORS: Colors) =>
     sectionHead: {
       flexDirection: "row",
       justifyContent: "space-between",
-      alignItems: "baseline",
+      alignItems: "center",
+      gap: 12,
       marginTop: 28,
       marginBottom: 10,
     },
+    titleRow: { flexDirection: "row", alignItems: "center", gap: 8 },
     sectionTitle: { color: COLORS.text, fontSize: 16, fontWeight: "700" },
     sectionHint: { color: COLORS.muted, fontSize: 12 },
+    hintFlex: { flexShrink: 1, textAlign: "right" }, // long names don't push the title
+
+    // Small rounded icon badge at the start of a row
+    badge: {
+      width: 32,
+      height: 32,
+      borderRadius: 10,
+      backgroundColor: COLORS.background,
+      borderWidth: 1,
+      borderColor: COLORS.border,
+      alignItems: "center",
+      justifyContent: "center",
+    },
 
     taskRow: { flexDirection: "row", alignItems: "center", paddingVertical: 12, gap: 12 },
     rowBorder: { borderTopWidth: 1, borderTopColor: COLORS.border },
     itemTitle: { color: COLORS.text, fontSize: 14, fontWeight: "600" },
     itemSub: { color: COLORS.muted, fontSize: 12, marginTop: 2, textTransform: "capitalize" },
+    dueWrap: { flexDirection: "row", alignItems: "center", gap: 4, flexShrink: 0 },
     due: { color: COLORS.muted, fontSize: 12, fontWeight: "600" },
 
     catRow: {},
-    catHead: { flexDirection: "row", justifyContent: "space-between", gap: 12, marginBottom: 8 },
+    catHead: {
+      flexDirection: "row",
+      alignItems: "center",
+      justifyContent: "space-between",
+      gap: 12,
+      marginBottom: 8,
+    },
     catTrack: { height: 6, borderRadius: 3, backgroundColor: COLORS.track, overflow: "hidden" },
     catFill: { height: 6, borderRadius: 3, backgroundColor: COLORS.accentLight },
 
     txRow: { flexDirection: "row", alignItems: "center", paddingVertical: 12, gap: 12 },
     amount: { color: COLORS.text, fontSize: 14, fontWeight: "700" },
 
+    emptyIcon: { alignItems: "center", marginTop: 2, marginBottom: 6 },
     emptyText: { color: COLORS.muted, fontSize: 13, textAlign: "center", paddingVertical: 6 },
   });

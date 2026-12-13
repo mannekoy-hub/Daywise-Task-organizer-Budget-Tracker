@@ -3,7 +3,7 @@ import { AppState, Platform } from "react-native";
 import { router, useRootNavigationState } from "expo-router";
 import * as Notifications from "expo-notifications";
 import { AndroidImportance } from "expo-notifications";
-import { getTasks, markTasksNotified, type Priority } from "@/Database/db";
+import { getAllTasks, markTasksNotified, type Priority } from "@/Database/db"; // CHANGED
 import { formatDateLong, toDateTime } from "@/utils/datetime";
 
 export const LEAD_MINUTES = 10; // "due soon" warning
@@ -67,7 +67,8 @@ async function doSync() {
   const perm = await Notifications.getPermissionsAsync();
   if (!perm.granted) return;
 
-  const tasks = await getTasks();
+  // CHANGED: tasks from every workspace, so switching never cancels reminders
+  const tasks = await getAllTasks();
   const now = Date.now();
 
   // 1. Cancel everything we scheduled before
